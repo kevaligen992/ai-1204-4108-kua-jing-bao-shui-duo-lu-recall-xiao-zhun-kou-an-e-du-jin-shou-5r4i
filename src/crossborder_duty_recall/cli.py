@@ -138,8 +138,105 @@ def run_degraded_scenario(db_path: str = ":memory:") -> dict[str, Any]:
         engine.store.close()
 
 
+def run_catalog_drift_scenario(db_path: str = ":memory:") -> dict[str, Any]:
+    """Exercise M8 catalog change adjudication: price drift, stale out-of-order records, and facility blocks."""
+    sample_dir = _sample_data_dir()
+    engine = BorderRecallEngine(db_path=db_path, bootstrap_default_tariff=True)
+    try:
+        feed_payload = _load_json(sample_dir / "bonded_catalog_feed.json")
+        change_scenario = _load_json(sample_dir / "catalog_change_events.json")
+
+        baseline_run = engine.execute_recall(feed_payload)
+
+        ingest_report = engine.catalog_ledger.ingest_payload(change_scenario["events"])
+        cache_evicted = 0
+        if ingest_report.applied > 0:
+            cache_evicted = engine.clearance_check.invalidate_catalog_cache()
+
+        updated_run = engine.execute_recall(feed_payload)
+        stable_run = engine.execute_recall(feed_payload)
+        cold_run = engine.execute_recall(change_scenario["cold_chain_recall_request"])
+        integrity = engine.decision_log.verify_integrity()
+
+        def ranked_price(run: dict[str, Any], sku_id: str) -> dict[str, Any] | None:
+            for item in run["result"]["ranked_items"]:
+                if item["sku_id"] == sku_id:
+                    return {
+                        "declared_price_cny": item["declared_price_cny"],
+                        "shipping_cny": item["shipping_cny"],
+                        "landed_total_cny": item["landed_total_cny"],
+                        "final_rank": item["final_rank"],
+                    }
+            return None
+
+        def blocked_reason(run: dict[str, Any], sku_id: str) -> dict[str, Any] | None:
+            for item in run["result"]["blocked_items"]:
+                if item["sku_id"] == sku_id:
+                    return {
+                        "stage": item["block_stage"],
+                        "reason_code": item["reason_code"],
+                        "reason_detail": item["reason_detail"],
+                    }
+            for receipt in run["rejection_receipts"]:
+                if receipt["sku_id"] == sku_id:
+                    return {
+                        "stage": receipt["stage"],
+                        "reason_code": receipt["reason_code"],
+                        "reason_detail": receipt["detail"],
+                    }
+            return None
+
+        serum_view = engine.catalog_ledger.resolve_view(
+            "SKU-JP-SERUM-01", "NGB_BEILUN", "WH-NGB-01"
+        )
+        ampoule_view = engine.catalog_ledger.resolve_view(
+            "SKU-KR-AMPOULE-03", "NGB_BEILUN", "WH-NGB-02"
+        )
+        receipt_statuses = [
+            {"event_id": r.event_id, "status": r.status, "applied_fields": list(r.applied_fields)}
+            for r in ingest_report.receipts
+        ]
+
+        return {
+            "mode": "catalog-drift",
+            "ingest": ingest_report.to_dict(),
+            "receipt_statuses": receipt_statuses,
+            "clearance_cache_evicted_on_ingest": cache_evicted,
+            "serum_before": ranked_price(baseline_run, "SKU-JP-SERUM-01"),
+            "serum_after": ranked_price(updated_run, "SKU-JP-SERUM-01"),
+            "serum_repeat": ranked_price(stable_run, "SKU-JP-SERUM-01"),
+            "serum_price_stable_across_repeats": (
+                ranked_price(updated_run, "SKU-JP-SERUM-01")
+                == ranked_price(stable_run, "SKU-JP-SERUM-01")
+            ),
+            "serum_adjudicated_basis": {
+                "state_hash": serum_view.state_hash,
+                "price_version_id": serum_view.price_version_id,
+                "price_effective_from": serum_view.price_effective_from,
+                "price_event_id": serum_view.price_event_id,
+                "price_cny": str(serum_view.declared_price_cny) if serum_view.declared_price_cny else None,
+                "shipping_cny": str(serum_view.shipping_cny) if serum_view.shipping_cny else None,
+            },
+            "serum_old_prices_absent": all(
+                item["declared_price_cny"] not in {"328.00", "309.00", "358.00"}
+                for item in updated_run["result"]["ranked_items"]
+                if item["sku_id"] == "SKU-JP-SERUM-01"
+            ),
+            "ampoule_adjudicated_stock": ampoule_view.stock_qty,
+            "ampoule_after_block": blocked_reason(updated_run, "SKU-KR-AMPOULE-03"),
+            "essence_after_block": blocked_reason(updated_run, "SKU-FR-ESSENCE-02"),
+            "cream_after_price": ranked_price(updated_run, "SKU-JP-LUX-CREAM-04"),
+            "cold_chain_sku_block": blocked_reason(cold_run, "SKU-NZ-COLD-FORMULA-08"),
+            "updated_rejection_receipt_count": len(updated_run["rejection_receipts"]),
+            "warm_repeat_cache_hits": stable_run["clearance_stats"]["cache_hits"],
+            "ledger_integrity": integrity.to_dict(),
+        }
+    finally:
+        engine.store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Build argparse CLI with demo, degraded, publish-tariff, recall, quota, and decisions commands."""
+    """Build argparse CLI with demo, degraded, catalog scenarios, publish-tariff, recall, quota, and decisions commands."""
     parser = argparse.ArgumentParser(
         prog="crossborder_duty_recall",
         description="Cross-border bonded e-commerce recall calibration, quota, and clearance CLI",
@@ -149,9 +246,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run normal bonded recall, tariff update, and quota allocation demo")
     sub.add_parser("degraded", help="Run degraded and adversarial customs edge-case verification")
+    sub.add_parser(
+        "catalog-drift",
+        help="Run catalog price/inventory/facility change adjudication and out-of-order drift scenario",
+    )
 
     pub = sub.add_parser("publish-tariff", help="Publish a tariff/contraband revision JSON file")
     pub.add_argument("--file", required=True, help="Path to tariff revision JSON payload")
+
+    cat_ingest = sub.add_parser("catalog-events", help="Ingest catalog change events from a JSON file")
+    cat_ingest.add_argument("--file", required=True, help="Path to catalog events JSON payload")
+
+    cat_state = sub.add_parser("catalog-state", help="Resolve adjudicated catalog state for a SKU or full snapshot")
+    cat_state.add_argument("--sku-id", default=None, help="SKU identifier (omit for full snapshot)")
+    cat_state.add_argument("--port", default=None, help="Optional port code scope")
+    cat_state.add_argument("--warehouse", default=None, help="Optional warehouse id scope")
+    cat_state.add_argument("--as-of", default=None, help="Optional point-in-time instant/date for price versions")
 
     rec = sub.add_parser("recall", help="Execute recall against a candidate feed JSON file")
     rec.add_argument("--file", required=True, help="Path to recall request JSON payload")
@@ -182,6 +292,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "catalog-drift":
+        output = run_catalog_drift_scenario(db_path=args.db)
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0
+
     bootstrap = args.command != "publish-tariff"
     engine = BorderRecallEngine(db_path=args.db, bootstrap_default_tariff=bootstrap)
     try:
@@ -190,6 +305,21 @@ def main(argv: list[str] | None = None) -> int:
             receipt = engine.tariff_gate.publish_from_payload(payload)
             inv = engine.clearance_check.invalidate_stale_cache(receipt.revision.revision_hash)
             output = {"publish_receipt": receipt.to_dict(), "cache_invalidation": inv.to_dict()}
+        elif args.command == "catalog-events":
+            payload = _load_json(Path(args.file))
+            report = engine.catalog_ledger.ingest_payload(payload)
+            evicted = (
+                engine.clearance_check.invalidate_catalog_cache() if report.applied > 0 else 0
+            )
+            output = {"ingest": report.to_dict(), "cache_invalidation": {"evicted_count": evicted}}
+        elif args.command == "catalog-state":
+            if args.sku_id:
+                view = engine.catalog_ledger.resolve_view(
+                    args.sku_id, args.port, args.warehouse, as_of=args.as_of
+                )
+                output = {"view": view.to_dict()}
+            else:
+                output = {"snapshot": engine.catalog_ledger.snapshot().to_dict()}
         elif args.command == "recall":
             payload = _load_json(Path(args.file))
             output = engine.execute_recall(payload)

@@ -1,0 +1,163 @@
+{
+  "scenario": "catalog_change_freshness_out_of_order",
+  "description": "改价/运费更新/补货/库存清零/仓库停用/冷链撤销批量到达，其中混入乱序旧记录与重复投递；验证下一次召回交付裁定后的新到手价与拦截回执，且旧记录不能回滚新状态。",
+  "buyer_id": "BUYER-CN-88012",
+  "target_port": "NGB_BEILUN",
+  "evaluation_date": "2026-12-05",
+  "events": [
+    {
+      "event_id": "CAT-EVT-SERUM-PRICE-101",
+      "event_type": "PRICE_UPDATE",
+      "source": "upstream_catalog_price_feed",
+      "sku_id": "SKU-JP-SERUM-01",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-01",
+      "source_seq": 101,
+      "event_time": "2026-12-01T02:00:00Z",
+      "effective_from": "2026-12-01T00:00:00Z",
+      "declared_price_cny": "309.00",
+      "shipping_cny": "11.00",
+      "note": "会员日首轮降价 328 -> 309"
+    },
+    {
+      "event_id": "CAT-EVT-AMPOULE-STOCK-ZERO-201",
+      "event_type": "INVENTORY_ZERO",
+      "source": "upstream_wms_stock_feed",
+      "sku_id": "SKU-KR-AMPOULE-03",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-02",
+      "source_seq": 201,
+      "event_time": "2026-12-02T08:00:00Z",
+      "stock_qty": 0,
+      "note": "韩国安瓶批次保税库存清零"
+    },
+    {
+      "event_id": "CAT-EVT-WH-NGB-02-DEACTIVATED-301",
+      "event_type": "WAREHOUSE_DEACTIVATE",
+      "source": "upstream_warehouse_registry",
+      "warehouse_id": "WH-NGB-02",
+      "port_code": "NGB_BEILUN",
+      "source_seq": 301,
+      "event_time": "2026-12-03T01:30:00Z",
+      "warehouse_active": false,
+      "note": "WH-NGB-02 仓内设备检修，暂停保税作业"
+    },
+    {
+      "event_id": "CAT-EVT-WH-NGB-01-COLD-REVOKED-401",
+      "event_type": "COLD_CHAIN_STATUS",
+      "source": "upstream_port_facility",
+      "warehouse_id": "WH-NGB-01",
+      "port_code": "NGB_BEILUN",
+      "source_seq": 401,
+      "event_time": "2026-12-03T02:10:00Z",
+      "cold_chain_ready": false,
+      "note": "WH-NGB-01 冷链温控故障，冷链能力临时撤销"
+    },
+    {
+      "event_id": "CAT-EVT-ESSENCE-RESTOCK-305",
+      "event_type": "RESTOCK",
+      "source": "upstream_wms_stock_feed",
+      "sku_id": "SKU-FR-ESSENCE-02",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-02",
+      "source_seq": 305,
+      "event_time": "2026-12-04T09:00:00Z",
+      "stock_qty": 600,
+      "note": "理肤泉精华补货 600 件（所在仓同日停用，仍应被设施拦截）"
+    },
+    {
+      "event_id": "CAT-EVT-CREAM-SHIPPING-402",
+      "event_type": "SHIPPING_UPDATE",
+      "source": "upstream_freight_feed",
+      "sku_id": "SKU-JP-LUX-CREAM-04",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-01",
+      "source_seq": 402,
+      "event_time": "2026-12-04T09:30:00Z",
+      "shipping_cny": "5.00",
+      "note": "上游运费下调 20 -> 5，旧到手价版本立即失效"
+    },
+    {
+      "event_id": "CAT-EVT-SERUM-PRICE-102",
+      "event_type": "PRICE_UPDATE",
+      "source": "upstream_catalog_price_feed",
+      "sku_id": "SKU-JP-SERUM-01",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-01",
+      "source_seq": 102,
+      "event_time": "2026-12-04T10:00:00Z",
+      "effective_from": "2026-12-04T10:00:00Z",
+      "declared_price_cny": "299.00",
+      "shipping_cny": "10.00",
+      "note": "最终调价 309 -> 299，下一次召回必须交付该价"
+    },
+    {
+      "event_id": "CAT-EVT-SERUM-PRICE-OLD-LATE-100",
+      "event_type": "PRICE_CHANGE",
+      "source": "upstream_catalog_price_feed",
+      "sku_id": "SKU-JP-SERUM-01",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-01",
+      "source_seq": 100,
+      "event_time": "2026-11-28T00:00:00Z",
+      "declared_price_cny": "358.00",
+      "shipping_cny": "14.00",
+      "note": "乱序到达的更旧价格记录（seq=100），不得把 299 改回 358"
+    },
+    {
+      "event_id": "CAT-EVT-SERUM-PRICE-102",
+      "event_type": "PRICE_UPDATE",
+      "source": "upstream_catalog_price_feed",
+      "sku_id": "SKU-JP-SERUM-01",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-01",
+      "source_seq": 102,
+      "event_time": "2026-12-04T10:00:00Z",
+      "effective_from": "2026-12-04T10:00:00Z",
+      "declared_price_cny": "299.00",
+      "shipping_cny": "10.00",
+      "note": "重复投递，必须幂等返回 DUPLICATE"
+    },
+    {
+      "event_id": "CAT-EVT-AMPOULE-STOCK-OLD-LATE-200",
+      "event_type": "STOCK_CHANGE",
+      "source": "upstream_wms_stock_feed",
+      "sku_id": "SKU-KR-AMPOULE-03",
+      "port_code": "NGB_BEILUN",
+      "warehouse_id": "WH-NGB-02",
+      "source_seq": 200,
+      "event_time": "2026-11-25T00:00:00Z",
+      "stock_qty": 999,
+      "note": "乱序到达的旧库存记录，不得把清零状态改回 999"
+    }
+  ],
+  "cold_chain_recall_request": {
+    "buyer_id": "BUYER-CN-COLD-07",
+    "query_text": "新西兰 婴幼儿配方奶粉 3段 冷链 保税直发",
+    "target_port": "NGB_BEILUN",
+    "evaluation_date": "2026-12-05",
+    "channel_feeds": [
+      {
+        "channel_name": "lexical_search",
+        "score_scale": "bm25_raw",
+        "hits": [
+          {
+            "sku_id": "SKU-NZ-COLD-FORMULA-08",
+            "title": "新西兰冷链运输婴幼儿配方奶粉3段900g 保税仓直发",
+            "hs_code": "19011010",
+            "origin_country": "NZ",
+            "port_code": "NGB_BEILUN",
+            "warehouse_id": "WH-NGB-01",
+            "customs_mode": "1210",
+            "declared_price_cny": "328.00",
+            "shipping_cny": "12.00",
+            "stock_qty": 180,
+            "raw_score": 22.0,
+            "rank": 1,
+            "requires_cold_chain": true
+          }
+        ]
+      }
+    ]
+  }
+}

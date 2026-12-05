@@ -52,6 +52,7 @@ class BorderDecisionLogService:
         clearance_summary: BatchClearanceSummary,
         merge_result: DutyMergeResult,
         quota_receipt: QuotaConsumeReceipt | None = None,
+        catalog_sync: dict[str, Any] | None = None,
     ) -> BorderDecisionRecord:
         """Persist a full cross-module recall decision record and its rejection receipts."""
         now = _utc_now_iso()
@@ -63,6 +64,7 @@ class BorderDecisionLogService:
             clearance_summary=clearance_summary,
             merge_result=merge_result,
             quota_receipt=quota_receipt,
+            catalog_sync=catalog_sync,
         )
 
         with self._store.transaction() as conn:

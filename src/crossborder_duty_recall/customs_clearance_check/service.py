@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from crossborder_duty_recall.core import CustomsStore
 from crossborder_duty_recall.customs_clearance_check.clearance_cache_verifier import (
@@ -27,6 +27,32 @@ from crossborder_duty_recall.tariff_contraband_gate.service import TariffContrab
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _catalog_view_lookup(
+    catalog_views: Any,
+    candidate: ClearanceCandidateInput,
+) -> Any | None:
+    """Resolve the M8 catalog view for a candidate from a mapping or aligned sequence."""
+    if catalog_views is None:
+        return None
+    if isinstance(catalog_views, Mapping):
+        for key in (
+            (candidate.sku_id, candidate.port_code, candidate.warehouse_id),
+            (candidate.sku_id, candidate.port_code),
+            candidate.sku_id,
+        ):
+            view = catalog_views.get(key)
+            if view is not None:
+                return view
+        return None
+    if isinstance(catalog_views, Sequence):
+        for view in catalog_views:
+            if getattr(view, "sku_id", None) == candidate.sku_id and (
+                getattr(view, "port_code", None) in (None, candidate.port_code)
+            ):
+                return view
+    return None
 
 
 class CustomsClearanceCheckService:
@@ -71,6 +97,18 @@ class CustomsClearanceCheckService:
             remaining_valid_count=remaining,
         )
 
+    def invalidate_catalog_cache(self) -> int:
+        """Purge all clearance cache rows after a catalog price/inventory/facility change.
+
+        Catalog changes can alter dutiable value, landed price, stock, warehouse or
+        cold-chain eligibility for any SKU, so the safest coherence action is a full
+        cache purge; cache keys additionally bind the per-SKU catalog state hash so
+        even rows written before the purge cannot be reused.
+        """
+        with self._store.transaction() as conn:
+            cursor = conn.execute("DELETE FROM clearance_cache")
+            return int(cursor.rowcount or 0)
+
     def fetch_cache_entry_strict(
         self,
         cache_key: str,
@@ -109,6 +147,7 @@ class CustomsClearanceCheckService:
         candidate: ClearanceCandidateInput,
         buyer_id: str,
         evaluation_date: str,
+        catalog_view: Any | None = None,
     ) -> tuple[ClearanceVerdict, int]:
         """Verify one candidate using revision-bound SQLite cache; returns (verdict, stale_evictions)."""
         active = self._tariff_gate.get_active_revision()
@@ -117,6 +156,7 @@ class CustomsClearanceCheckService:
 
         inv_report = self.invalidate_stale_cache(active.revision_hash)
         quota_snapshot = self._quota_enforcer.get_or_init_buyer_quota(buyer_id)
+        catalog_state_hash = str(getattr(catalog_view, "state_hash", "") or "")
         cache_key = build_clearance_cache_key(
             port_code=candidate.port_code,
             sku_id=candidate.sku_id,
@@ -126,6 +166,7 @@ class CustomsClearanceCheckService:
             evaluation_date=evaluation_date,
             tariff_revision_hash=active.revision_hash,
             buyer_quota_epoch=quota_snapshot.quota_epoch,
+            catalog_state_hash=catalog_state_hash,
         )
 
         cached = self.fetch_cache_entry_strict(
@@ -136,7 +177,9 @@ class CustomsClearanceCheckService:
         if cached is not None:
             return cached, inv_report.evicted_count
 
-        port_ready = check_port_facility_readiness(candidate, self._ports_config)
+        port_ready = check_port_facility_readiness(
+            candidate, self._ports_config, catalog_view=catalog_view
+        )
         contraband = self._tariff_gate.evaluate_candidate(
             sku_id=candidate.sku_id,
             port_code=candidate.port_code,
@@ -172,8 +215,9 @@ class CustomsClearanceCheckService:
                 """
                 INSERT OR REPLACE INTO clearance_cache (
                     cache_key, port_code, sku_id, hs_code,
-                    tariff_revision_hash, buyer_quota_epoch, verdict_json, cached_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    tariff_revision_hash, buyer_quota_epoch, catalog_state_hash,
+                    verdict_json, cached_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cache_key,
@@ -182,6 +226,7 @@ class CustomsClearanceCheckService:
                     candidate.hs_code,
                     active.revision_hash,
                     quota_snapshot.quota_epoch,
+                    catalog_state_hash,
                     json.dumps(verdict.to_dict(), ensure_ascii=False),
                     now,
                 ),
@@ -193,6 +238,7 @@ class CustomsClearanceCheckService:
         candidates: Sequence[ClearanceCandidateInput],
         buyer_id: str,
         evaluation_date: str,
+        catalog_views: Any | None = None,
     ) -> BatchClearanceSummary:
         """Verify a batch of candidates, collecting cache hit/miss and stale eviction stats."""
         active = self._tariff_gate.get_active_revision()
@@ -206,7 +252,13 @@ class CustomsClearanceCheckService:
         cache_misses = 0
 
         for cand in candidates:
-            verdict, ev = self.verify_candidate(cand, buyer_id, evaluation_date)
+            catalog_view = _catalog_view_lookup(catalog_views, cand)
+            verdict, ev = self.verify_candidate(
+                cand,
+                buyer_id,
+                evaluation_date,
+                catalog_view=catalog_view,
+            )
             total_evicted += ev
             if verdict.from_cache:
                 cache_hits += 1

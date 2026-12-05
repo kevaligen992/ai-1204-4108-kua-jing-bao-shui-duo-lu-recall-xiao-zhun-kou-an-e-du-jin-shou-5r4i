@@ -36,6 +36,10 @@ class ClearanceCacheStaleError(CrossborderDutyError):
     """Raised when a cached clearance verdict belongs to a superseded tariff revision."""
 
 
+class CatalogChangeValidationError(CrossborderDutyError):
+    """Raised when a catalog price/inventory/facility change event is malformed or unsupported."""
+
+
 class InvalidPortConfigError(CrossborderDutyError):
     """Raised when port configuration is malformed or references an unknown port."""
 
@@ -101,12 +105,98 @@ CREATE TABLE IF NOT EXISTS clearance_cache (
     hs_code TEXT NOT NULL,
     tariff_revision_hash TEXT NOT NULL,
     buyer_quota_epoch INTEGER NOT NULL,
+    catalog_state_hash TEXT NOT NULL DEFAULT '',
     verdict_json TEXT NOT NULL,
     cached_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_clearance_cache_rev
     ON clearance_cache(tariff_revision_hash);
+
+CREATE TABLE IF NOT EXISTS catalog_change_events (
+    event_id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    sku_id TEXT NOT NULL DEFAULT '',
+    scope_port TEXT NOT NULL DEFAULT '*',
+    scope_warehouse TEXT NOT NULL DEFAULT '*',
+    facility_type TEXT,
+    facility_code TEXT,
+    source TEXT NOT NULL DEFAULT 'upstream',
+    source_seq INTEGER,
+    event_time TEXT,
+    effective_from TEXT NOT NULL,
+    effective_basis TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    ordering_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    event_hash TEXT NOT NULL,
+    ingest_status TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_events_sku
+    ON catalog_change_events(sku_id, received_at);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_events_facility
+    ON catalog_change_events(facility_type, facility_code);
+
+CREATE TABLE IF NOT EXISTS catalog_price_versions (
+    price_version_id TEXT PRIMARY KEY,
+    sku_id TEXT NOT NULL,
+    scope_port TEXT NOT NULL DEFAULT '*',
+    scope_warehouse TEXT NOT NULL DEFAULT '*',
+    price_cny TEXT NOT NULL,
+    shipping_cny TEXT NOT NULL,
+    effective_from TEXT NOT NULL,
+    effective_to TEXT,
+    origin_event_id TEXT NOT NULL,
+    ordering_key TEXT NOT NULL,
+    version_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_price_versions_sku
+    ON catalog_price_versions(sku_id, effective_from);
+
+CREATE TABLE IF NOT EXISTS catalog_sku_state (
+    sku_id TEXT NOT NULL,
+    scope_port TEXT NOT NULL DEFAULT '*',
+    scope_warehouse TEXT NOT NULL DEFAULT '*',
+    price_cny TEXT,
+    shipping_cny TEXT,
+    price_version_id TEXT,
+    price_effective_from TEXT,
+    price_event_id TEXT,
+    stock_qty INTEGER,
+    stock_effective_from TEXT,
+    stock_event_id TEXT,
+    requires_cold_chain INTEGER,
+    cold_requirement_event_id TEXT,
+    slot_markers_json TEXT NOT NULL DEFAULT '{}',
+    state_revision INTEGER NOT NULL DEFAULT 0,
+    state_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (sku_id, scope_port, scope_warehouse)
+);
+
+CREATE TABLE IF NOT EXISTS catalog_facility_state (
+    facility_type TEXT NOT NULL,
+    facility_code TEXT NOT NULL,
+    port_code TEXT,
+    active INTEGER,
+    cold_chain_ready INTEGER,
+    ordering_key TEXT,
+    origin_event_id TEXT,
+    effective_from TEXT,
+    slot_markers_json TEXT NOT NULL DEFAULT '{}',
+    state_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (facility_type, facility_code)
+);
+
+CREATE TABLE IF NOT EXISTS catalog_ledger_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS border_decision_logs (
     decision_id TEXT PRIMARY KEY,
@@ -245,9 +335,19 @@ class CustomsStore:
             conn.close()
 
     def initialize_schema(self) -> None:
-        """Create all tables and indices idempotently."""
+        """Create all tables and indices idempotently, applying lightweight column migrations."""
         with self.transaction() as conn:
             conn.executescript(SCHEMA_DDL)
+            self._migrate_schema(conn)
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after the initial snapshot to pre-existing SQLite databases."""
+        cache_cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(clearance_cache)")}
+        if "catalog_state_hash" not in cache_cols:
+            conn.execute(
+                "ALTER TABLE clearance_cache ADD COLUMN catalog_state_hash TEXT NOT NULL DEFAULT ''"
+            )
 
     def journal_mode(self) -> str:
         """Inspect active SQLite journal mode for diagnostics and tests."""

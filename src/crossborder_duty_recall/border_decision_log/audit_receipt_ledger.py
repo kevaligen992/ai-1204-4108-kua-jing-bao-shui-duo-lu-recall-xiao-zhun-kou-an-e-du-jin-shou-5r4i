@@ -56,13 +56,15 @@ def build_decision_payload(
     clearance_summary: BatchClearanceSummary,
     merge_result: DutyMergeResult,
     quota_receipt: QuotaConsumeReceipt | None = None,
+    catalog_sync: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble cross-module structured audit payload covering M1, M3, M4/M5, and M6."""
+    """Assemble cross-module structured audit payload covering M1, M3, M4/M5, M6, and M8."""
     return {
         "port_code": port_code,
         "intent": intent.to_dict(),
         "quota_snapshot": quota_snapshot.to_dict(),
         "quota_consume_receipt": quota_receipt.to_dict() if quota_receipt else None,
+        "catalog_sync": catalog_sync or None,
         "clearance_stats": {
             "active_tariff_revision_id": clearance_summary.active_tariff_revision_id,
             "active_tariff_revision_hash": clearance_summary.active_tariff_revision_hash,

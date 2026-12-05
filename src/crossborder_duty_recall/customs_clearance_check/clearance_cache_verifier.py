@@ -24,8 +24,15 @@ def build_clearance_cache_key(
     evaluation_date: str,
     tariff_revision_hash: str,
     buyer_quota_epoch: int,
+    catalog_state_hash: str = "",
 ) -> str:
-    """Build deterministic cache key tightly bound to tariff revision hash and quota epoch (TRAP-54)."""
+    """Build deterministic cache key tightly bound to tariff revision, quota epoch and catalog state.
+
+    TRAP-54 binds the key to ``tariff_revision_hash``/``buyer_quota_epoch``; the
+    catalog state hash additionally binds every price/freight/stock/facility
+    adjudication so a stale landed price or sellable verdict can never be served
+    after an upstream catalog change.
+    """
     return canonical_sha256(
         {
             "port_code": port_code,
@@ -36,6 +43,7 @@ def build_clearance_cache_key(
             "evaluation_date": evaluation_date,
             "tariff_revision_hash": tariff_revision_hash,
             "buyer_quota_epoch": buyer_quota_epoch,
+            "catalog_state_hash": catalog_state_hash,
         }
     )
 
@@ -63,8 +71,15 @@ def verify_cache_entry_freshness(
 def check_port_facility_readiness(
     candidate: ClearanceCandidateInput,
     ports_config: dict[str, Any],
+    catalog_view: Any | None = None,
 ) -> tuple[bool, str, str]:
-    """Verify port registration, warehouse membership, customs mode, cold-chain, and stock."""
+    """Verify port registration, warehouse membership, customs mode, cold-chain, and stock.
+
+    When a M8 catalog adjudicated view is supplied, its winning facility/inventory
+    facts override the feed snapshot: a deactivated warehouse, a revoked cold-chain
+    capability, or zero adjudicated stock produces a blocking receipt even if the
+    original channel feed still carried the stale sellable attributes.
+    """
     ports = ports_config.get("ports", {})
     port_meta = ports.get(candidate.port_code)
     if port_meta is None:
@@ -86,6 +101,17 @@ def check_port_facility_readiness(
             f"Warehouse {candidate.warehouse_id} is not registered under port {candidate.port_code}",
         )
 
+    # Catalog-adjudicated warehouse deactivation (upstream WAREHOUSE_STATUS event).
+    warehouse_active = getattr(catalog_view, "warehouse_active", None)
+    if warehouse_active is False:
+        basis_event = getattr(catalog_view, "warehouse_event_id", None) or "catalog-change-ledger"
+        return (
+            False,
+            "WAREHOUSE_DEACTIVATED",
+            f"Warehouse {candidate.warehouse_id} at {candidate.port_code} has been deactivated "
+            f"by catalog change event {basis_event}; SKU {candidate.sku_id} cannot be cleared",
+        )
+
     if candidate.requires_cold_chain and not bool(port_meta.get("cold_chain_ready", False)):
         return (
             False,
@@ -93,12 +119,34 @@ def check_port_facility_readiness(
             f"Port {candidate.port_code} lacks cold-chain clearance capability for {candidate.sku_id}",
         )
 
-    if candidate.stock_qty <= 0:
+    # Catalog-adjudicated cold-chain capability revocation on a port that is
+    # otherwise configured as cold-chain ready.
+    catalog_cold_ready = getattr(catalog_view, "cold_chain_ready", None)
+    if candidate.requires_cold_chain and catalog_cold_ready is False:
+        basis_event = getattr(catalog_view, "cold_chain_event_id", None) or "catalog-change-ledger"
         return (
             False,
-            "OUT_OF_BONDED_STOCK",
-            f"SKU {candidate.sku_id} has zero available bonded inventory at {candidate.warehouse_id}",
+            "COLD_CHAIN_UNAVAILABLE",
+            f"Cold-chain capability for {candidate.port_code}/{candidate.warehouse_id} was revoked "
+            f"by catalog change event {basis_event}; SKU {candidate.sku_id} requires cold chain",
         )
+
+    effective_stock = candidate.stock_qty
+    catalog_stock = getattr(catalog_view, "stock_qty", None)
+    if catalog_stock is not None:
+        effective_stock = int(catalog_stock)
+
+    if effective_stock <= 0:
+        basis_event = getattr(catalog_view, "stock_event_id", None)
+        if basis_event:
+            detail = (
+                f"SKU {candidate.sku_id} has zero adjudicated bonded inventory at "
+                f"{candidate.warehouse_id} (catalog event {basis_event}, "
+                f"effective {getattr(catalog_view, 'stock_effective_from', None)})"
+            )
+        else:
+            detail = f"SKU {candidate.sku_id} has zero available bonded inventory at {candidate.warehouse_id}"
+        return False, "OUT_OF_BONDED_STOCK", detail
 
     return True, "PORT_READY", "Bonded port and warehouse facility checks passed"
 
